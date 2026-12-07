@@ -3,3 +3,4 @@ out/
 server
 worker
 client
+tests/logs/
