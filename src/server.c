@@ -9,6 +9,92 @@
 #include "jobs.h"
 #include "protocol.h"
 
+static int handle_worker_result(int fd, const message_t *msg)
+{
+    char *body = NULL;
+    if (proto_recv_body(fd, msg->body_len, &body) != PROTO_OK)
+        return -1;
+
+    enum state final_state;
+    switch (msg->kind) {
+    case RES_EXIT:
+        final_state = DONE;
+        break;
+    case RES_TIMEOUT:
+        final_state = KILLED_TIMEOUT;
+        break;
+    case RES_SIGNAL:
+        final_state = KILLED_SIGNAL;
+        break;
+    case RES_CANCELLED:
+        final_state = CANCELLED;
+        break;
+    default:
+        free(body);
+        return -1;
+    }
+
+    int rc = 0;
+    pthread_mutex_lock(&table_lock);
+
+    struct job *job = job_find(msg->id);
+    if (job != NULL && job->state == RUNNING && job->worker_fd == fd) {
+        char path[64];
+        snprintf(path, sizeof path, "out/%s", job->id);
+
+        FILE *output = fopen(path, "wb");
+        if (output == NULL) {
+            perror(path);
+            rc = -1;
+        } else {
+            size_t written = fwrite(body, 1, msg->body_len, output);
+            int close_result = fclose(output);
+
+            if (written != msg->body_len || close_result != 0) {
+                fprintf(stderr, "server: could not save output to %s\n", path);
+                unlink(path);
+                rc = -1;
+            } else {
+                set_state(job, final_state, msg->value);
+            }
+        }
+    }
+
+    pthread_mutex_unlock(&table_lock);
+    free(body);
+    return rc;
+}
+
+static void send_saved_output(int fd, const char *id)
+{
+    char path[64];
+    snprintf(path, sizeof path, "out/%s", id);
+
+    FILE *output = fopen(path, "rb");
+    if (output == NULL) {
+        proto_sendf(fd, "ERR could not open job output");
+        return;
+    }
+
+    char *body = malloc(PROTO_MAX_BODY + 1u);
+    if (body == NULL) {
+        fclose(output);
+        proto_sendf(fd, "ERR could not allocate output buffer");
+        return;
+    }
+
+    size_t len = fread(body, 1, PROTO_MAX_BODY + 1u, output);
+    int read_failed = ferror(output);
+    fclose(output);
+
+    if (read_failed || len > PROTO_MAX_BODY)
+        proto_sendf(fd, "ERR could not read job output");
+    else
+        proto_send_ok_body(fd, body, len);
+
+    free(body);
+}
+
 static void *handle_connection(void *arg)
 {
     int fd = *(int *)arg;
@@ -25,6 +111,24 @@ static void *handle_connection(void *arg)
 
         if (rc != PROTO_OK) {
             proto_sendf(fd, "ERR %s", proto_strerror(rc));
+        } else if (msg.type == MSG_REGISTER) {
+            if (proto_sendf(fd, "OK") == PROTO_OK) {
+                printf("server: worker registered, K=%d\n", msg.slots);
+
+                while (proto_recv_line(fd, line, sizeof line) == PROTO_OK) {
+                    message_t result;
+                    if (proto_parse_message(line, &result) != PROTO_OK ||
+                        result.type != MSG_RESULT) {
+                        proto_sendf(fd, "ERR expected worker result");
+                        break;
+                    }
+
+                    if (handle_worker_result(fd, &result) != 0)
+			break;
+                }
+
+                printf("server: worker disconnected\n");
+            }
         } else if (msg.type == MSG_SUBMIT) {
             char id[PROTO_MAX_ID];
 
@@ -68,9 +172,29 @@ static void *handle_connection(void *arg)
             pthread_mutex_unlock(&table_lock);
 
             proto_sendf(fd, "%s", reply);
-        } else {
-            proto_sendf(fd, "ERR request not implemented yet");
-        }
+        } else if (msg.type == MSG_FETCH) {
+            const char *reply = "UNKNOWN";
+            char id[PROTO_MAX_ID];
+
+            pthread_mutex_lock(&table_lock);
+            struct job *job = job_find(msg.id);
+            if (job != NULL) {
+                if (job->state == QUEUED || job->state == RUNNING) {
+                    reply = "NOT FINISHED";
+                } else {
+                    snprintf(id, sizeof id, "%s", job->id);
+                    reply = NULL;
+                }
+            }
+            pthread_mutex_unlock(&table_lock);
+
+            if (reply != NULL)
+                proto_sendf(fd, "%s", reply);
+            else
+                send_saved_output(fd, id);
+	} else {
+		proto_sendf(fd, "ERR request not implemented yet");
+	}
     }
 
     close(fd);
