@@ -1,3 +1,5 @@
+#include <pthread.h>
+#include <stdatomic.h>
 #include <errno.h>
 #include <sys/wait.h>
 #include "protocol.h"
@@ -47,8 +49,16 @@ static int64_t monotonic_ms(void)
     return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 
-static int run_job(int fd, const message_t *run)
+struct job_task {
+    int fd;
+    message_t run;
+    atomic_int cancel_requested;
+};
+
+static int run_job(struct job_task *task)
 {
+    int fd = task->fd;
+    const message_t *run = &task->run;
     char *output = malloc(PROTO_MAX_BODY);
     if (output == NULL)
         return -1;
@@ -87,6 +97,7 @@ static int run_job(int fd, const message_t *run)
 
     size_t length = 0;
     int timed_out = 0;
+    int cancelled = 0;
     int pipe_open = 1;
     int status;
     pid_t waited = 0;
@@ -113,13 +124,18 @@ static int run_job(int fd, const message_t *run)
         }
 
         int64_t remaining = deadline - monotonic_ms();
-        if (!timed_out && remaining <= 0) {
-            timed_out = 1;
-            (void)kill(-pid, SIGKILL);
+        if (!timed_out && !cancelled) {
+            if (atomic_load(&task->cancel_requested)) {
+                cancelled = 1;
+                (void)kill(-pid, SIGKILL);
+            } else if (remaining <= 0) {
+                timed_out = 1;
+                (void)kill(-pid, SIGKILL);
+            }
         }
 
         int delay = 50;
-        if (!timed_out && remaining < delay)
+        if (!timed_out && !cancelled && remaining < delay)
             delay = (int)remaining;
 
         struct pollfd input = { .fd = pipe_fd[0], .events = POLLIN };
@@ -165,7 +181,10 @@ static int run_job(int fd, const message_t *run)
     };
     snprintf(result.id, sizeof result.id, "%s", run->id);
 
-    if (timed_out) {
+    if (cancelled) {
+	result.kind = RES_CANCELLED;
+	result.value = 0;
+    } else if (timed_out) {
 	result.kind = RES_TIMEOUT;
 	result.value = 0;
     } else if (WIFEXITED(status)) {
@@ -182,6 +201,17 @@ static int run_job(int fd, const message_t *run)
 
     free(output);
     return rc;
+}
+
+static void *job_thread(void *arg)
+{
+    struct job_task *task = arg;
+
+    if (run_job(task) != PROTO_OK) {
+        fprintf(stderr, "worker: could not run job or send result\n");
+        shutdown(task->fd, SHUT_RDWR);
+    }
+   return NULL;
 }
 
 int main(int argc, char **argv)
@@ -222,6 +252,12 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    struct job_task task = { .fd = fd };
+    atomic_init(&task.cancel_requested, 0);
+
+    pthread_t thread;
+    int thread_started = 0;
+
     while (proto_recv_line(fd, line, sizeof line) == PROTO_OK) {
         message_t msg;
         if (proto_parse_message(line, &msg) != PROTO_OK) {
@@ -229,15 +265,37 @@ int main(int argc, char **argv)
             break;
         }
 
+        if (msg.type == MSG_KILL) {
+            if (thread_started && strcmp(msg.id, task.run.id) == 0)
+                atomic_store(&task.cancel_requested, 1);
+            continue;
+        }
+
         if (msg.type != MSG_RUN) {
-            fprintf(stderr, "worker: expected a run message\n");
+            fprintf(stderr, "worker: expected run or kill\n");
             break;
         }
 
-        if (run_job(fd, &msg) != PROTO_OK) {
-            fprintf(stderr, "worker: could not run job or send result\n");
+        /* With K=1, the server sends the next job after the previous result. */
+        if (thread_started) {
+            pthread_join(thread, NULL);
+            thread_started = 0;
+        }
+
+        task.run = msg;
+        atomic_store(&task.cancel_requested, 0);
+
+        if (pthread_create(&thread, NULL, job_thread, &task) != 0) {
+            fprintf(stderr, "worker: could not start job thread\n");
             break;
         }
+        thread_started = 1;
+    }
+
+    if (thread_started) {
+        atomic_store(&task.cancel_requested, 1);
+        shutdown(fd, SHUT_RDWR);
+        pthread_join(thread, NULL);
     }
 
     close(fd);
