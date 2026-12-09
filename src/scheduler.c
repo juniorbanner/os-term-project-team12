@@ -1,0 +1,122 @@
+#include "scheduler.h"
+#include "jobs.h"
+#include "protocol.h"
+
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+
+struct worker {
+    int fd;
+    int capacity;
+    int free_slots;
+    struct worker *next;
+};
+
+static struct worker *workers;
+static pthread_mutex_t dispatch_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void sched_worker_joined(int worker_fd, int k)
+{
+    struct worker *worker = malloc(sizeof *worker);
+    if (worker == NULL) {
+        fprintf(stderr, "scheduler: could not track worker %d\n", worker_fd);
+        return;
+    }
+
+    worker->fd = worker_fd;
+    worker->capacity = k;
+    worker->free_slots = k;
+    worker->next = workers;
+    workers = worker;
+}
+
+void sched_worker_left(int worker_fd)
+{
+    struct worker **entry = &workers;
+
+    while (*entry != NULL) {
+        if ((*entry)->fd == worker_fd) {
+            struct worker *worker = *entry;
+            *entry = worker->next;
+            free(worker);
+            return;
+        }
+        entry = &(*entry)->next;
+    }
+}
+
+void sched_slot_freed(int worker_fd)
+{
+    for (struct worker *worker = workers; worker != NULL; worker = worker->next) {
+        if (worker->fd == worker_fd) {
+            if (worker->free_slots < worker->capacity)
+                worker->free_slots++;
+            return;
+        }
+    }
+}
+
+void sched_dispatch(void)
+{
+    pthread_mutex_lock(&dispatch_lock);
+
+    for (;;) {
+        pthread_mutex_lock(&table_lock);
+
+        struct worker *worker = workers;
+        while (worker != NULL && worker->free_slots == 0)
+            worker = worker->next;
+
+        struct job *job = NULL;
+        for (size_t i = 0; i < job_count(); i++) {
+            struct job *candidate = job_at(i);
+            if (candidate->state == QUEUED) {
+                job = candidate;
+                break;
+            }
+        }
+
+        if (worker == NULL || job == NULL) {
+            pthread_mutex_unlock(&table_lock);
+            break;
+        }
+
+        int worker_fd = worker->fd;
+        int send_fd = dup(worker_fd);
+        if (send_fd == -1) {
+            pthread_mutex_unlock(&table_lock);
+            perror("scheduler: dup");
+            break;
+        }
+
+        message_t run = {
+            .type = MSG_RUN,
+            .timeout = job->timeout
+        };
+        snprintf(run.id, sizeof run.id, "%s", job->id);
+        snprintf(run.command, sizeof run.command, "%s", job->command);
+
+        worker->free_slots--;
+        job->worker_fd = worker_fd;
+        set_state(job, RUNNING, 0);
+
+        pthread_mutex_unlock(&table_lock);
+
+        int rc = proto_send_message(send_fd, &run);
+        if (rc != PROTO_OK)
+            shutdown(send_fd, SHUT_RDWR);
+        close(send_fd);
+
+        if (rc != PROTO_OK) {
+            fprintf(stderr, "scheduler: dispatch failed for %s\n", run.id);
+            break;
+        }
+
+        printf("dispatch: %s -> worker %d\n", run.id, worker_fd);
+    }
+
+    pthread_mutex_unlock(&dispatch_lock);
+}
