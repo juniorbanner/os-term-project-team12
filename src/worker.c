@@ -7,6 +7,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdint.h>
+#include <time.h>
 
 static int connect_to_server(const char *host, const char *port)
 {
@@ -34,6 +38,13 @@ static int connect_to_server(const char *host, const char *port)
 
     freeaddrinfo(addresses);
     return fd;
+}
+
+static int64_t monotonic_ms(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 
 static int run_job(int fd, const message_t *run)
@@ -75,37 +86,75 @@ static int run_job(int fd, const message_t *run)
     close(pipe_fd[1]);
 
     size_t length = 0;
-    int read_failed = 0;
+    int timed_out = 0;
+    int pipe_open = 1;
+    int status;
+    pid_t waited = 0;
     char chunk[4096];
 
-    for (;;) {
+    int64_t deadline = monotonic_ms() + (int64_t)run->timeout * 1000;
+
+    /* The child also calls setpgid(). Doing it here closes the startup race. */
+    (void)setpgid(pid, pid);
+
+    while (pipe_open || waited == 0) {
+        if (!pipe_open || timed_out) {
+            if (waited == 0) {
+                waited = waitpid(pid, &status, WNOHANG);
+                if (waited == -1 && errno == EINTR) {
+                    waited = 0;
+                    continue;
+                }
+                if (waited == -1)
+                    break;
+            }
+            if (!pipe_open && waited == pid)
+                break;
+        }
+
+        int64_t remaining = deadline - monotonic_ms();
+        if (!timed_out && remaining <= 0) {
+            timed_out = 1;
+            (void)kill(-pid, SIGKILL);
+        }
+
+        int delay = 50;
+        if (!timed_out && remaining < delay)
+            delay = (int)remaining;
+
+        struct pollfd input = { .fd = pipe_fd[0], .events = POLLIN };
+        int ready = poll(&input, pipe_open ? 1 : 0, delay);
+
+        if (ready == -1 && errno == EINTR)
+            continue;
+        if (ready < 0)
+            break;
+        if (ready == 0)
+            continue;
+
         ssize_t received = read(pipe_fd[0], chunk, sizeof chunk);
-        if (received == 0)
+        if (received < 0 && errno == EINTR)
+            continue;
+        if (received < 0)
             break;
-        if (received < 0) {
-            if (errno == EINTR)
-                continue;
-            read_failed = 1;
-            break;
+        if (received == 0) {
+            pipe_open = 0;
+            continue;
         }
 
         size_t keep = (size_t)received;
         if (keep > PROTO_MAX_BODY - length)
             keep = PROTO_MAX_BODY - length;
-
         memcpy(output + length, chunk, keep);
         length += keep;
     }
 
     close(pipe_fd[0]);
 
-    int status;
-    pid_t waited;
-    do {
-        waited = waitpid(pid, &status, 0);
-    } while (waited == -1 && errno == EINTR);
-
-    if (read_failed || waited == -1) {
+    if (waited != pid) {
+        (void)kill(-pid, SIGKILL);
+        while (waitpid(pid, &status, 0) == -1 && errno == EINTR) {
+        }
         free(output);
         return -1;
     }
@@ -116,7 +165,10 @@ static int run_job(int fd, const message_t *run)
     };
     snprintf(result.id, sizeof result.id, "%s", run->id);
 
-    if (WIFEXITED(status)) {
+    if (timed_out) {
+	result.kind = RES_TIMEOUT;
+	result.value = 0;
+    } else if (WIFEXITED(status)) {
         result.kind = RES_EXIT;
         result.value = WEXITSTATUS(status);
     } else {
