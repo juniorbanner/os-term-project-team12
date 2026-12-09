@@ -1,6 +1,6 @@
 #ifndef JOBS_H
 #define JOBS_H
-
+#include <stddef.h>
 #include <pthread.h>
 #include <time.h>
 
@@ -30,5 +30,8 @@ extern pthread_mutex_t table_lock;
 struct job *job_add(const char *command, int timeout, int priority);
 struct job *job_find(const char *id);
 void set_state(struct job *j, enum state, int result);
+
+size_t job_count(void);
+struct job *job_at(size_t index);
 
 #endif

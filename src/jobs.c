@@ -62,3 +62,15 @@ return &jobs[i];
 
 return NULL;
 }
+size_t job_count(void)
+{
+	return used_jobs;
+}
+
+struct job *job_at(size_t index)
+{
+	if (index >= used_jobs)
+		return NULL;
+
+	return &jobs[index];
+}

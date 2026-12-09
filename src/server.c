@@ -7,6 +7,7 @@
 #include <pthread.h>
 
 #include "jobs.h"
+#include "scheduler.h"
 #include "protocol.h"
 
 static int handle_worker_result(int fd, const message_t *msg)
@@ -56,6 +57,7 @@ static int handle_worker_result(int fd, const message_t *msg)
                 rc = -1;
             } else {
                 set_state(job, final_state, msg->value);
+		sched_slot_freed(fd);
             }
         }
     }
@@ -115,6 +117,11 @@ static void *handle_connection(void *arg)
             if (proto_sendf(fd, "OK") == PROTO_OK) {
                 printf("server: worker registered, K=%d\n", msg.slots);
 
+		pthread_mutex_lock(&table_lock);
+		sched_worker_joined(fd, msg.slots);
+		pthread_mutex_unlock(&table_lock);
+		sched_dispatch();
+
                 while (proto_recv_line(fd, line, sizeof line) == PROTO_OK) {
                     message_t result;
                     if (proto_parse_message(line, &result) != PROTO_OK ||
@@ -125,6 +132,7 @@ static void *handle_connection(void *arg)
 
                     if (handle_worker_result(fd, &result) != 0)
 			break;
+		    sched_dispatch();
                 }
 
                 printf("server: worker disconnected\n");
@@ -140,8 +148,10 @@ static void *handle_connection(void *arg)
 
             if (job == NULL)
                 proto_sendf(fd, "ERR could not add job");
-            else
+            else {
                 proto_sendf(fd, "%s", id);
+		sched_dispatch();
+	    }
         } else if (msg.type == MSG_STATUS) {
             char reply[64] = "UNKNOWN";
 
