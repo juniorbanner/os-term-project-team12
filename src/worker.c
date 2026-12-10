@@ -53,6 +53,26 @@ static int64_t monotonic_ms(void)
 
 static pthread_mutex_t result_send_lock = PTHREAD_MUTEX_INITIALIZER;
 
+static atomic_int shutdown_requested = 0;
+
+static void *wait_for_shutdown(void *arg)
+{
+    int fd = *(int *)arg;
+    sigset_t signals;
+    int signal_number;
+
+    sigemptyset(&signals);
+    sigaddset(&signals, SIGTERM);
+
+    if (sigwait(&signals, &signal_number) == 0) {
+        alarm(2);
+        atomic_store(&shutdown_requested, 1);
+        shutdown(fd, SHUT_RD);
+    }
+
+    return NULL;
+}
+
 struct job_task {
     int fd;
     message_t run;
@@ -130,7 +150,8 @@ static int run_job(struct job_task *task)
 
         int64_t remaining = deadline - monotonic_ms();
         if (!timed_out && !cancelled) {
-            if (atomic_load(&task->cancel_requested)) {
+            if (atomic_load(&shutdown_requested) ||
+		atomic_load(&task->cancel_requested)) {
                 cancelled = 1;
                 (void)kill(-pid, SIGKILL);
             } else if (remaining <= 0) {
@@ -186,9 +207,12 @@ static int run_job(struct job_task *task)
     };
     snprintf(result.id, sizeof result.id, "%s", run->id);
 
-    if (cancelled) {
-	result.kind = RES_CANCELLED;
-	result.value = 0;
+    if (cancelled && atomic_load(&shutdown_requested)) {
+        result.kind = RES_SIGNAL;
+        result.value = SIGKILL;
+    } else if (cancelled) {
+        result.kind = RES_CANCELLED;
+        result.value = 0;
     } else if (timed_out) {
 	result.kind = RES_TIMEOUT;
 	result.value = 0;
@@ -225,6 +249,15 @@ static void *job_thread(void *arg)
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
+
+    sigset_t signals;
+    sigemptyset(&signals);
+    sigaddset(&signals, SIGTERM);
+
+    if (pthread_sigmask(SIG_BLOCK, &signals, NULL) != 0) {
+        fprintf(stderr, "worker: could not block SIGTERM\n");
+        return 1;
+    }
 
     if (argc < 3 || argc > 4) {
         fprintf(stderr, "usage: %s <server-host> <server-port> [K]\n", argv[0]);
@@ -279,7 +312,17 @@ int main(int argc, char **argv)
         atomic_init(&jobs[i].task.finished, 0);
     }
 
+    pthread_t shutdown_thread;
+    if (pthread_create(&shutdown_thread, NULL, wait_for_shutdown, &fd) != 0) {
+        fprintf(stderr, "worker: could not start shutdown thread\n");
+        free(jobs);
+        close(fd);
+        return 1;
+    }
+
     while (proto_recv_line(fd, line, sizeof line) == PROTO_OK) {
+	if (atomic_load(&shutdown_requested))
+	    break;
         message_t msg;
         if (proto_parse_message(line, &msg) != PROTO_OK) {
             fprintf(stderr, "worker: invalid server message\n");
@@ -337,13 +380,19 @@ int main(int argc, char **argv)
             atomic_store(&jobs[i].task.cancel_requested, 1);
     }
 
-    shutdown(fd, SHUT_RDWR);
+    if (!atomic_load(&shutdown_requested))
+	shutdown(fd, SHUT_RDWR);
 
     for (int i = 0; i < slots; i++) {
         if (jobs[i].started)
             pthread_join(jobs[i].thread, NULL);
     }
 
+    if (!atomic_load(&shutdown_requested))
+        pthread_kill(shutdown_thread, SIGTERM);
+    pthread_join(shutdown_thread, NULL);
+
+    alarm(0);
     free(jobs);
     close(fd);
     return 0;
