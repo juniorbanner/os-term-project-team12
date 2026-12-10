@@ -1,3 +1,5 @@
+#include <signal.h>
+#include <sys/stat.h>
 #include <errno.h>
 #include <netinet/in.h>
 #include <stdio.h>
@@ -39,7 +41,8 @@ static int handle_worker_result(int fd, const message_t *msg)
     pthread_mutex_lock(&table_lock);
 
     struct job *job = job_find(msg->id);
-    if (job != NULL && job->state == RUNNING && job->worker_fd == fd) {
+    if (job != NULL && job->worker_fd == fd &&
+	(job->state == RUNNING || job->state == CANCELLED)) {
         char path[64];
         snprintf(path, sizeof path, "out/%s", job->id);
 
@@ -56,8 +59,11 @@ static int handle_worker_result(int fd, const message_t *msg)
                 unlink(path);
                 rc = -1;
             } else {
-                set_state(job, final_state, msg->value);
-		sched_slot_freed(fd);
+                if (job->state != CANCELLED)
+                    set_state(job, final_state, msg->value);
+
+                job->worker_fd = -1;
+                sched_slot_freed(fd);
             }
         }
     }
@@ -134,7 +140,22 @@ static void *handle_connection(void *arg)
 			break;
 		    sched_dispatch();
                 }
+		pthread_mutex_lock(&table_lock);
+                sched_worker_left(fd);
 
+                for (size_t i = 0; i < job_count(); i++) {
+                    struct job *job = job_at(i);
+                    if (job->worker_fd != fd)
+                        continue;
+
+                    if (job->state == RUNNING)
+                        set_state(job, KILLED_SIGNAL, 9);
+
+                    job->worker_fd = -1;
+                }
+
+                pthread_mutex_unlock(&table_lock);
+                sched_dispatch();
                 printf("server: worker disconnected\n");
             }
         } else if (msg.type == MSG_SUBMIT) {
@@ -182,6 +203,8 @@ static void *handle_connection(void *arg)
             pthread_mutex_unlock(&table_lock);
 
             proto_sendf(fd, "%s", reply);
+	} else if (msg.type == MSG_CANCEL) {
+            proto_sendf(fd, "%s", sched_cancel_job(msg.id));
         } else if (msg.type == MSG_FETCH) {
             const char *reply = "UNKNOWN";
             char id[PROTO_MAX_ID];
@@ -211,6 +234,15 @@ static void *handle_connection(void *arg)
     return NULL;
 }
 
+static void handle_sigterm(int signal_number)
+{
+    (void)signal_number;
+
+    static const char message[] = "server: shutting down\n";
+    (void)write(STDOUT_FILENO, message, sizeof message - 1);
+    _exit(0);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -225,6 +257,11 @@ int main(int argc, char **argv)
     if (end == argv[1] || *end != '\0' || port < 1 || port > 65535) {
         fprintf(stderr, "server: invalid port\n");
         return 1;
+    }
+
+    if (mkdir("out", 0755) == -1 && errno != EEXIST) {
+	perror("server: mkdir out");
+	return 1;
     }
 
     int listener = socket(AF_INET, SOCK_STREAM, 0);
@@ -259,6 +296,15 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    struct sigaction action = {0};
+    action.sa_handler = handle_sigterm;
+    sigemptyset(&action.sa_mask);
+
+    if (sigaction(SIGTERM, &action, NULL) == -1) {
+        perror("sigaction");
+        close(listener);
+        return 1;
+    }
     printf("server: listening on port %ld\n", port);
 
     for (;;) {

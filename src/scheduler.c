@@ -120,3 +120,43 @@ void sched_dispatch(void)
 
     pthread_mutex_unlock(&dispatch_lock);
 }
+
+const char *sched_cancel_job(const char *id)
+{
+    const char *reply = "UNKNOWN";
+    int send_fd = -1;
+
+    pthread_mutex_lock(&dispatch_lock);
+    pthread_mutex_lock(&table_lock);
+
+    struct job *job = job_find(id);
+    if (job != NULL) {
+        if (job->state == QUEUED) {
+            set_state(job, CANCELLED, 0);
+            reply = "CANCELLED";
+        } else if (job->state == RUNNING) {
+            send_fd = dup(job->worker_fd);
+            if (send_fd == -1) {
+                reply = "ERR could not contact worker";
+            } else {
+                set_state(job, CANCELLED, 0);
+                reply = "CANCELLED";
+            }
+        } else {
+            reply = "ALREADY FINISHED";
+        }
+    }
+
+    pthread_mutex_unlock(&table_lock);
+
+    if (send_fd != -1) {
+        if (proto_sendf(send_fd, "kill %s", id) != PROTO_OK) {
+            fprintf(stderr, "scheduler: could not send kill for %s\n", id);
+            shutdown(send_fd, SHUT_RDWR);
+        }
+        close(send_fd);
+    }
+
+    pthread_mutex_unlock(&dispatch_lock);
+    return reply;
+}
