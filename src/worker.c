@@ -1,3 +1,5 @@
+#define _GNU_SOURCE
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <errno.h>
@@ -49,10 +51,13 @@ static int64_t monotonic_ms(void)
     return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 
+static pthread_mutex_t result_send_lock = PTHREAD_MUTEX_INITIALIZER;
+
 struct job_task {
     int fd;
     message_t run;
     atomic_int cancel_requested;
+    atomic_int finished;
 };
 
 static int run_job(struct job_task *task)
@@ -64,7 +69,7 @@ static int run_job(struct job_task *task)
         return -1;
 
     int pipe_fd[2];
-    if (pipe(pipe_fd) == -1) {
+    if (pipe2(pipe_fd, O_CLOEXEC) == -1) {
         free(output);
         return -1;
     }
@@ -195,9 +200,12 @@ static int run_job(struct job_task *task)
         result.value = WTERMSIG(status);
     }
 
+    pthread_mutex_lock(&result_send_lock);
+    atomic_store(&task->finished, 1);
     int rc = proto_send_message(fd, &result);
     if (rc == PROTO_OK && length > 0)
         rc = proto_send_all(fd, output, length);
+    pthread_mutex_unlock(&result_send_lock);
 
     free(output);
     return rc;
@@ -252,11 +260,24 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    struct job_task task = { .fd = fd };
-    atomic_init(&task.cancel_requested, 0);
+    struct worker_slot {
+        struct job_task task;
+        pthread_t thread;
+        int started;
+    };
 
-    pthread_t thread;
-    int thread_started = 0;
+    struct worker_slot *jobs = calloc((size_t)slots, sizeof *jobs);
+    if (jobs == NULL) {
+        perror("worker: calloc");
+        close(fd);
+        return 1;
+    }
+
+    for (int i = 0; i < slots; i++) {
+        jobs[i].task.fd = fd;
+        atomic_init(&jobs[i].task.cancel_requested, 0);
+        atomic_init(&jobs[i].task.finished, 0);
+    }
 
     while (proto_recv_line(fd, line, sizeof line) == PROTO_OK) {
         message_t msg;
@@ -266,8 +287,14 @@ int main(int argc, char **argv)
         }
 
         if (msg.type == MSG_KILL) {
-            if (thread_started && strcmp(msg.id, task.run.id) == 0)
-                atomic_store(&task.cancel_requested, 1);
+            for (int i = 0; i < slots; i++) {
+                if (jobs[i].started &&
+                    !atomic_load(&jobs[i].task.finished) &&
+                    strcmp(msg.id, jobs[i].task.run.id) == 0) {
+                    atomic_store(&jobs[i].task.cancel_requested, 1);
+                    break;
+                }
+            }
             continue;
         }
 
@@ -276,28 +303,48 @@ int main(int argc, char **argv)
             break;
         }
 
-        /* With K=1, the server sends the next job after the previous result. */
-        if (thread_started) {
-            pthread_join(thread, NULL);
-            thread_started = 0;
+        struct worker_slot *slot = NULL;
+        for (int i = 0; i < slots; i++) {
+            if (!jobs[i].started || atomic_load(&jobs[i].task.finished)) {
+                slot = &jobs[i];
+                break;
+            }
         }
 
-        task.run = msg;
-        atomic_store(&task.cancel_requested, 0);
+        if (slot == NULL) {
+            fprintf(stderr, "worker: server sent more than K jobs\n");
+            break;
+        }
 
-        if (pthread_create(&thread, NULL, job_thread, &task) != 0) {
+        if (slot->started) {
+            pthread_join(slot->thread, NULL);
+            slot->started = 0;
+        }
+
+        slot->task.run = msg;
+        atomic_store(&slot->task.cancel_requested, 0);
+        atomic_store(&slot->task.finished, 0);
+
+        if (pthread_create(&slot->thread, NULL, job_thread, &slot->task) != 0) {
             fprintf(stderr, "worker: could not start job thread\n");
             break;
         }
-        thread_started = 1;
+        slot->started = 1;
     }
 
-    if (thread_started) {
-        atomic_store(&task.cancel_requested, 1);
-        shutdown(fd, SHUT_RDWR);
-        pthread_join(thread, NULL);
+    for (int i = 0; i < slots; i++) {
+        if (jobs[i].started)
+            atomic_store(&jobs[i].task.cancel_requested, 1);
     }
 
+    shutdown(fd, SHUT_RDWR);
+
+    for (int i = 0; i < slots; i++) {
+        if (jobs[i].started)
+            pthread_join(jobs[i].thread, NULL);
+    }
+
+    free(jobs);
     close(fd);
     return 0;
 }
