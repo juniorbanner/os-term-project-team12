@@ -305,6 +305,11 @@ int main(int argc, char **argv)
         close(listener);
         return 1;
     }
+    if (jobs_open_journal() == -1) {
+        perror("server: open jobs.log");
+        close(listener);
+        return 1;
+    }
     printf("server: listening on port %ld\n", port);
 
     for (;;) {

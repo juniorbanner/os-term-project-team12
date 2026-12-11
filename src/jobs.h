@@ -34,4 +34,6 @@ void set_state(struct job *j, enum state, int result);
 size_t job_count(void);
 struct job *job_at(size_t index);
 
+int jobs_open_journal(void);
+
 #endif
