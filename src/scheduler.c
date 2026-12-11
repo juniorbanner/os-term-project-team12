@@ -5,6 +5,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -59,6 +60,39 @@ void sched_slot_freed(int worker_fd)
     }
 }
 
+/* Caller must hold table_lock. */
+static struct job *pick_next_job(void)
+{
+    struct job *best = NULL;
+    int best_priority = -1;
+    unsigned long best_number = 0;
+    time_t now = time(NULL);
+
+    for (size_t i = 0; i < job_count(); i++) {
+        struct job *job = job_at(i);
+        if (job->state != QUEUED)
+            continue;
+
+        double waited = difftime(now, job->queued_at);
+        int effective = job->priority;
+
+        if (waited >= 5.0 * (9 - effective))
+            effective = 9;
+        else if (waited > 0)
+            effective += (int)(waited / 5.0);
+
+        unsigned long number = strtoul(job->id + 4, NULL, 10);
+        if (best == NULL || effective > best_priority ||
+            (effective == best_priority && number < best_number)) {
+            best = job;
+            best_priority = effective;
+            best_number = number;
+        }
+    }
+
+    return best;
+}
+
 void sched_dispatch(void)
 {
     pthread_mutex_lock(&dispatch_lock);
@@ -70,14 +104,7 @@ void sched_dispatch(void)
         while (worker != NULL && worker->free_slots == 0)
             worker = worker->next;
 
-        struct job *job = NULL;
-        for (size_t i = 0; i < job_count(); i++) {
-            struct job *candidate = job_at(i);
-            if (candidate->state == QUEUED) {
-                job = candidate;
-                break;
-            }
-        }
+        struct job *job = pick_next_job();
 
         if (worker == NULL || job == NULL) {
             pthread_mutex_unlock(&table_lock);
