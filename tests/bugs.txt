@@ -1,0 +1,17 @@
+# Team 12 - real bugs we hit (needed for report section 5: "One real failure")
+# For each bug: date | who | what went wrong (paste real log lines) | cause | fix (commit / PR)
+
+2026-12-09 | Sardor (found while reviewing main)
+What went wrong: the server saves each finished job's output in out/<id>, but nothing
+  created the out/ folder. tests/run_tests.sh deletes out/ before every run, so saving
+  a result would fail with "out/T12-1: No such file or directory", the server would
+  drop the worker's connection, and the job would never finish.
+Cause: server.c opened out/<id> without making the folder first.
+Fix: mkdir("out", 0755) at server start, ignoring "already exists". Baxshillo, PR #12.
+
+2026-12-09 | Sardor
+What went wrong: after Baxshillo's server (PR #4) was merged, main could not build the
+  server: server.c calls job_add(), job_find() and set_state() from jobs.c, but the
+  Makefile still built the server from server.c and protocol.c only.
+Cause: new .c files were added without adding them to the Makefile.
+Fix: added src/jobs.c and src/scheduler.c to the server lines in the Makefile. Sardor, PR #6.
