@@ -8,5 +8,5 @@ void sched_slot_freed(int worker_fd);
 
 /* Call after releasing table_lock. */
 void sched_dispatch(void);
-
+const char *sched_cancel_job(const char *id);
 #endif
